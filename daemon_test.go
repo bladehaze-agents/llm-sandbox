@@ -172,6 +172,63 @@ func TestPolicyValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("Disable Sanitization Flag Check", func(t *testing.T) {
+		// Before spawning, let's stop the default daemon so we don't have socket binding conflicts.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+
+		// Spawn a daemon instance with sanitization disabled
+		cmdNoSan := exec.Command("./host-proxy", "-disable-sanitization")
+		errNoSan := cmdNoSan.Start()
+		if errNoSan != nil {
+			t.Fatalf("Failed to start daemon: %v", errNoSan)
+		}
+		defer func() {
+			_ = cmdNoSan.Process.Kill()
+			_ = cmdNoSan.Wait()
+		}()
+
+		time.Sleep(100 * time.Millisecond)
+
+		req := TestRequest{
+			RequestID: []byte("0123456789abcdef"),
+			Command:   "env",
+			Args:      []string{},
+			Cwd:       "/",
+			Env: []string{
+				"Myenv=highfidelity",
+				"AWS_SECRET_ACCESS_KEY=supersecret",
+				"LD_PRELOAD=/tmp/malicious.so",
+			},
+		}
+		stdout, _, exitCode, err := executeRequest("/tmp/cmd_proxy.sock", req)
+		if err != nil {
+			t.Fatalf("Request failed: %v", err)
+		}
+
+		if exitCode != 0 {
+			t.Errorf("Expected exit code 0, got %d", exitCode)
+		}
+
+		outStr := string(stdout)
+		if !contains(stdout, "Myenv=highfidelity") {
+			t.Errorf("Expected Myenv to be passed to execution environment: %s", outStr)
+		}
+		if !contains(stdout, "AWS_SECRET_ACCESS_KEY=supersecret") {
+			t.Errorf("Expected AWS_SECRET_ACCESS_KEY to pass through when sanitization is disabled: %s", outStr)
+		}
+		if !contains(stdout, "LD_PRELOAD=/tmp/malicious.so") {
+			t.Errorf("Expected LD_PRELOAD to pass through when sanitization is disabled: %s", outStr)
+		}
+
+		// Re-spawn the default daemon for subsequent checks
+		cmd = exec.Command("./host-proxy")
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("Failed to restart default daemon: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	})
+
 	t.Run("Malformed Frame Injection Check", func(t *testing.T) {
 		conn, err := net.Dial("unix", "/tmp/cmd_proxy.sock")
 		if err != nil {

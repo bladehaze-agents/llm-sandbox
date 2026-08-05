@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -70,7 +71,34 @@ func (fw *FrameWriter) WriteFrame(streamType byte, requestID []byte, payload []b
 	return nil
 }
 
+var (
+	disableSanitization bool
+)
+
 func sanitizeAndMergeEnv(clientEnv []string) []string {
+	if disableSanitization {
+		// When sanitization is completely disabled, we merge the host's background env
+		// with the client environment, allowing client env variables to overwrite host ones.
+		merged := make(map[string]string)
+		for _, envStr := range os.Environ() {
+			parts := strings.SplitN(envStr, "=", 2)
+			if len(parts) == 2 {
+				merged[parts[0]] = parts[1]
+			}
+		}
+		for _, envStr := range clientEnv {
+			parts := strings.SplitN(envStr, "=", 2)
+			if len(parts) == 2 {
+				merged[parts[0]] = parts[1]
+			}
+		}
+		var finalEnv []string
+		for k, v := range merged {
+			finalEnv = append(finalEnv, k+"="+v)
+		}
+		return finalEnv
+	}
+
 	// Baseline clean environment
 	baseline := map[string]string{
 		"PATH":      "/usr/local/bin:/usr/bin:/bin",
@@ -250,6 +278,9 @@ func handleClient(conn net.Conn) {
 }
 
 func main() {
+	flag.BoolVar(&disableSanitization, "disable-sanitization", false, "Disable client environment sanitization (pass all client environment variables directly)")
+	flag.Parse()
+
 	socketPath := "/tmp/cmd_proxy.sock"
 	_ = os.Remove(socketPath)
 
