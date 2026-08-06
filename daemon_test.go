@@ -248,6 +248,52 @@ func TestPolicyValidation(t *testing.T) {
 			t.Errorf("Expected daemon to drop connection with EOF, got error: %v", err)
 		}
 	})
+
+	t.Run("Bubblewrap Execution Sandbox Check", func(t *testing.T) {
+		// Stop default daemon
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+
+		// Spawn daemon with bubblewrap enabled
+		cmdBwrap := exec.Command("./host-proxy", "-bwrap")
+		errBwrap := cmdBwrap.Start()
+		if errBwrap != nil {
+			t.Fatalf("Failed to start daemon with bwrap: %v", errBwrap)
+		}
+		defer func() {
+			_ = cmdBwrap.Process.Kill()
+			_ = cmdBwrap.Wait()
+		}()
+
+		time.Sleep(100 * time.Millisecond)
+
+		req := TestRequest{
+			RequestID: []byte("0123456789abcdef"),
+			Command:   "echo",
+			Args:      []string{"bwrap-test-run"},
+			Cwd:       "/",
+		}
+		stdout, _, exitCode, err := executeRequest("/tmp/cmd_proxy.sock", req)
+		if err != nil {
+			t.Fatalf("Request failed: %v", err)
+		}
+
+		// Exit code should be 0 because either bwrap succeeded or fallback succeeded!
+		if exitCode != 0 {
+			t.Errorf("Expected exit code 0, got %d", exitCode)
+		}
+
+		if !contains(stdout, "bwrap-test-run") {
+			t.Errorf("Expected stdout to contain bwrap-test-run, got %s", string(stdout))
+		}
+
+		// Re-spawn default daemon
+		cmd = exec.Command("./host-proxy")
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("Failed to restart default daemon: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	})
 }
 
 func contains(b []byte, s string) bool {

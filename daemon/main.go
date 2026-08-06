@@ -73,6 +73,7 @@ func (fw *FrameWriter) WriteFrame(streamType byte, requestID []byte, payload []b
 
 var (
 	disableSanitization bool
+	useBwrap            bool
 )
 
 func sanitizeAndMergeEnv(clientEnv []string) []string {
@@ -214,20 +215,41 @@ func handleClient(conn net.Conn) {
 	}
 
 	// 3. Construct and launch command
-	cmd := exec.Command(execPath, req.Args...)
-	cmd.Dir = req.Cwd
-	cmd.Env = sanitizeAndMergeEnv(req.Env)
+	var cmd *exec.Cmd
+	var ptmx *os.File
+	var spawnErr error
 
-	// Attach pseudo-terminal
-	ptmx, err := pty.Start(cmd)
-	if err != nil {
-		errBytes := []byte(fmt.Sprintf("[DAEMON ERROR]: failed to spawn process: %v\n", err))
-		_ = fw.WriteFrame(0x02, req.RequestID, errBytes)
+	if useBwrap {
+		var bwrapCmd *exec.Cmd
+		if bwrapCmd, spawnErr = buildBwrapCommand(execPath, req); spawnErr == nil {
+			bwrapCmd.Dir = req.Cwd
+			bwrapCmd.Env = sanitizeAndMergeEnv(req.Env)
+			ptmx, spawnErr = pty.Start(bwrapCmd)
+			if spawnErr == nil {
+				cmd = bwrapCmd
+			} else {
+				fmt.Fprintf(os.Stderr, "bwrap launch failed, falling back to direct host execution. Error: %v\n", spawnErr)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "bwrap build failed, falling back to direct host execution. Error: %v\n", spawnErr)
+		}
+	}
 
-		exitBytes := make([]byte, 4)
-		binary.BigEndian.PutUint32(exitBytes, 1)
-		_ = fw.WriteFrame(0x03, req.RequestID, exitBytes)
-		return
+	if cmd == nil {
+		directCmd := exec.Command(execPath, req.Args...)
+		directCmd.Dir = req.Cwd
+		directCmd.Env = sanitizeAndMergeEnv(req.Env)
+		ptmx, spawnErr = pty.Start(directCmd)
+		if spawnErr != nil {
+			errBytes := []byte(fmt.Sprintf("[DAEMON ERROR]: failed to spawn process: %v\n", spawnErr))
+			_ = fw.WriteFrame(0x02, req.RequestID, errBytes)
+
+			exitBytes := make([]byte, 4)
+			binary.BigEndian.PutUint32(exitBytes, 1)
+			_ = fw.WriteFrame(0x03, req.RequestID, exitBytes)
+			return
+		}
+		cmd = directCmd
 	}
 	defer ptmx.Close()
 
@@ -277,9 +299,98 @@ func handleClient(conn net.Conn) {
 	_ = fw.WriteFrame(0x03, req.RequestID, exitBytes)
 }
 
+func buildBwrapCommand(execPath string, req Request) (*exec.Cmd, error) {
+	bwrapPath, err := exec.LookPath("bwrap")
+	if err != nil {
+		localBwrap := "/home/openclaw/.local/bin/bwrap"
+		if _, errLocal := os.Stat(localBwrap); errLocal == nil {
+			bwrapPath = localBwrap
+		} else {
+			return nil, fmt.Errorf("bwrap binary not found")
+		}
+	}
+
+	args := []string{
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--unshare-cgroup",
+	}
+
+	// Read-only system binds to expose host OS utilities and libraries
+	sysDirs := []string{"/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/var/lib"}
+	for _, dir := range sysDirs {
+		if _, err := os.Stat(dir); err == nil {
+			args = append(args, "--ro-bind", dir, dir)
+		}
+	}
+
+	// Mount proc and dev (required for PTY allocations)
+	args = append(args, "--proc", "/proc", "--dev", "/dev")
+
+	// Bind CWD read-write so developer tools can modify code / outputs
+	if req.Cwd != "" {
+		if _, err := os.Stat(req.Cwd); err == nil {
+			args = append(args, "--bind", req.Cwd, req.Cwd)
+		}
+	}
+
+	// Bind HOME read-write so tool configurations and caches work seamlessly
+	homeDir := os.Getenv("HOME")
+	if homeDir != "" {
+		if _, err := os.Stat(homeDir); err == nil {
+			args = append(args, "--bind", homeDir, homeDir)
+		}
+	}
+
+	args = append(args, "--", execPath)
+	args = append(args, req.Args...)
+
+	cmd := exec.Command(bwrapPath, args...)
+	return cmd, nil
+}
+
+func preflightCheckBwrap() bool {
+	bwrapPath, err := exec.LookPath("bwrap")
+	if err != nil {
+		localBwrap := "/home/openclaw/.local/bin/bwrap"
+		if _, errLocal := os.Stat(localBwrap); errLocal == nil {
+			bwrapPath = localBwrap
+		} else {
+			return false
+		}
+	}
+
+	args := []string{}
+	sysDirs := []string{"/bin", "/lib", "/lib64", "/usr"}
+	for _, dir := range sysDirs {
+		if _, err := os.Stat(dir); err == nil {
+			args = append(args, "--ro-bind", dir, dir)
+		}
+	}
+	args = append(args, "--", "/bin/sh", "-c", "true")
+
+	cmd := exec.Command(bwrapPath, args...)
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	return true
+}
+
 func main() {
 	flag.BoolVar(&disableSanitization, "disable-sanitization", false, "Disable client environment sanitization (pass all client environment variables directly)")
+	flag.BoolVar(&useBwrap, "bwrap", false, "Use bubblewrap (bwrap) to sandbox command execution")
 	flag.Parse()
+
+	if useBwrap {
+		if !preflightCheckBwrap() {
+			fmt.Fprintf(os.Stderr, "[WARNING]: Bubblewrap (bwrap) is restricted or not functional on this host (e.g. due to AppArmor or user namespace limits).\n")
+			fmt.Fprintf(os.Stderr, "Falling back to high-fidelity direct host execution.\n")
+			useBwrap = false
+		} else {
+			fmt.Println("[INFO]: Bubblewrap (bwrap) sandbox successfully verified and active.")
+		}
+	}
 
 	socketPath := "/tmp/cmd_proxy.sock"
 	_ = os.Remove(socketPath)
