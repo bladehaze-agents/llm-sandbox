@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# llm-sandbox: Secure High-Fidelity CLI Execution Launcher
+#
+# Launches an isolated bash/sh shell inside a secure Bubblewrap container where
+# all critical commands are intercepted by the proxy cmd-shim and validated on the host.
+
+set -e
+
+show_usage() {
+  echo "Usage: $0 [options] <workspace_path>"
+  echo ""
+  echo "Options:"
+  echo "  -m, --mount <path>    Mount an additional directory read-write inside the sandbox"
+  echo "  -h, --help            Show this help message"
+  echo ""
+  echo "Example:"
+  echo "  $0 -m /data/db /home/openclaw/workspace"
+  exit 1
+}
+
+ADDITIONAL_MOUNTS=()
+WORKSPACE_PATH=""
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -m|--mount)
+      if [[ -z "$2" ]]; then
+        echo "Error: --mount requires a path argument"
+        show_usage
+      fi
+      ADDITIONAL_MOUNTS+=("$2")
+      shift 2
+      ;;
+    -h|--help)
+      show_usage
+      ;;
+    -*)
+      echo "Error: Unknown option $1"
+      show_usage
+      ;;
+    *)
+      if [[ -n "$WORKSPACE_PATH" ]]; then
+        echo "Error: Multiple workspace paths provided"
+        show_usage
+      fi
+      WORKSPACE_PATH="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$WORKSPACE_PATH" ]]; then
+  echo "Error: Workspace path is required"
+  show_usage
+fi
+
+# Resolve absolute paths
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_PATH=$(realpath "$WORKSPACE_PATH")
+
+if [[ ! -d "$WORKSPACE_PATH" ]]; then
+  echo "Error: Workspace path '$WORKSPACE_PATH' does not exist or is not a directory"
+  exit 1
+fi
+
+# Ensure host-proxy daemon is running
+SOCKET_PATH="/tmp/cmd_proxy.sock"
+if ! pgrep -x "host-proxy" >/dev/null; then
+  echo "[*] Launching host-proxy daemon on the host..."
+  rm -f "$SOCKET_PATH"
+  # Locate host-proxy binary
+  DAEMON_PATH="$SCRIPT_DIR/host-proxy"
+  if [[ ! -f "$DAEMON_PATH" ]]; then
+    DAEMON_PATH=$(which host-proxy 2>/dev/null || true)
+  fi
+  if [[ -z "$DAEMON_PATH" || ! -f "$DAEMON_PATH" ]]; then
+    echo "Error: host-proxy binary not found. Please compile it first using 'go build'."
+    exit 1
+  fi
+  # Start the daemon in the background
+  "$DAEMON_PATH" &
+  DAEMON_PID=$!
+  sleep 0.5
+  # Setup trap to stop daemon if we spun it up
+  trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
+else
+  echo "[+] Connected to existing host-proxy daemon."
+fi
+
+# Get cmd-shim path
+SHIM_PATH="$SCRIPT_DIR/cmd-shim"
+if [[ ! -f "$SHIM_PATH" ]]; then
+  SHIM_PATH=$(which cmd-shim 2>/dev/null || true)
+fi
+if [[ -z "$SHIM_PATH" || ! -f "$SHIM_PATH" ]]; then
+  echo "Error: cmd-shim binary not found. Please compile it first using 'go build'."
+  exit 1
+fi
+
+# Setup sandbox intercepted bin directory inside /tmp
+SANDBOX_BIN="/tmp/llm-sandbox-bin"
+rm -rf "$SANDBOX_BIN"
+mkdir -p "$SANDBOX_BIN"
+
+# Commands from CommandPolicy registry in daemon/main.go
+POLICY_COMMANDS=(
+  "git" "npm" "kubectl" "ls" "cat" "echo" "grep" 
+  "python3" "python" "sh" "bash" "sha256sum" "whoami" "env"
+)
+
+# Symlink all policy-controlled commands to our cmd-shim
+for cmd in "${POLICY_COMMANDS[@]}"; do
+  ln -sf "$SHIM_PATH" "$SANDBOX_BIN/$cmd"
+done
+
+echo "[*] Preparing secure Bubblewrap sandbox..."
+echo "    - Workspace: $WORKSPACE_PATH (Read-Write)"
+for mnt in "${ADDITIONAL_MOUNTS[@]}"; do
+  echo "    - Additional Mount: $mnt (Read-Write)"
+done
+
+# Check if bwrap is installed/functional on the host
+BWRAP_PATH=$(which bwrap 2>/dev/null || true)
+if [[ -z "$BWRAP_PATH" ]]; then
+  BWRAP_PATH="/home/openclaw/.local/bin/bwrap"
+fi
+
+BWRAP_AVAILABLE=true
+if [[ ! -f "$BWRAP_PATH" ]]; then
+  BWRAP_AVAILABLE=false
+fi
+
+if [ "$BWRAP_AVAILABLE" = true ]; then
+  # Build bwrap arguments
+  BWRAP_ARGS=(
+    "--unshare-pid"
+    "--unshare-ipc"
+    "--unshare-uts"
+    "--unshare-cgroup"
+    "--proc" "/proc"
+    "--dev" "/dev"
+  )
+
+  # Bind mount core system folders read-only
+  for dir in /usr /lib /lib64 /bin /sbin /etc; do
+    if [[ -d "$dir" ]]; then
+      BWRAP_ARGS+=("--ro-bind" "$dir" "$dir")
+    fi
+  done
+
+  # Bind mount /tmp so the client can talk to the host socket & access custom bin directory
+  BWRAP_ARGS+=("--bind" "/tmp" "/tmp")
+
+  # Bind mount workspace read-write
+  BWRAP_ARGS+=("--bind" "$WORKSPACE_PATH" "$WORKSPACE_PATH")
+
+  # Bind mount additional directories read-write
+  for mnt in "${ADDITIONAL_MOUNTS[@]}"; do
+    ABS_MNT=$(realpath "$mnt" 2>/dev/null || echo "$mnt")
+    if [[ -d "$ABS_MNT" ]]; then
+      BWRAP_ARGS+=("--bind" "$ABS_MNT" "$ABS_MNT")
+    else
+      echo "Warning: Mount path '$mnt' does not exist or is not a directory, skipping."
+    fi
+  done
+
+  # Setup environment and spawn shell inside bwrap sandbox
+  echo "[+] Bubblewrap Sandbox verified and launching..."
+  echo "[!] Welcome to the Secure LLM Sandbox Shell!"
+  echo "    All policy commands run transparently via the host proxy."
+  echo ""
+  
+  "$BWRAP_PATH" "${BWRAP_ARGS[@]}" \
+    --chdir "$WORKSPACE_PATH" \
+    --setenv PATH "/tmp/llm-sandbox-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    --setenv HOME "/tmp" \
+    /bin/bash
+else
+  # Fallback to pure path interception on environments without bwrap
+  echo "[WARNING]: Bubblewrap is not installed/functional on this host."
+  echo "           Falling back to high-fidelity PATH-interception shell."
+  echo "[!] Welcome to the Policy-Enforced Shell!"
+  echo ""
+
+  # Start interactive bash with the sandboxed PATH prepended
+  PATH="/tmp/llm-sandbox-bin:$PATH" HOME="/tmp" bash --noprofile --norc
+fi
