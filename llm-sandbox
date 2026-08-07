@@ -7,19 +7,24 @@
 set -e
 
 show_usage() {
-  echo "Usage: $0 [options] <workspace_path>"
+  echo "Usage: $0 [options] [workspace_path] [-- command args...]"
   echo ""
   echo "Options:"
   echo "  -m, --mount <path>    Mount an additional directory read-write inside the sandbox"
   echo "  -h, --help            Show this help message"
   echo ""
-  echo "Example:"
-  echo "  $0 -m /data/db /home/openclaw/workspace"
+  echo "If workspace_path is omitted, it defaults to the current working directory."
+  echo "If no command is specified after '--', it defaults to launching an interactive bash shell."
+  echo ""
+  echo "Examples:"
+  echo "  $0 -- bash"
+  echo "  $0 -m /data/db -- python3 main.py"
   exit 1
 }
 
 ADDITIONAL_MOUNTS=()
 WORKSPACE_PATH=""
+INNER_CMD=()
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -34,6 +39,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       show_usage
+      ;;
+    --)
+      shift
+      INNER_CMD=("$@")
+      break
       ;;
     -*)
       echo "Error: Unknown option $1"
@@ -51,8 +61,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$WORKSPACE_PATH" ]]; then
-  echo "Error: Workspace path is required"
-  show_usage
+  WORKSPACE_PATH="."
 fi
 
 # Resolve absolute paths
@@ -171,11 +180,15 @@ if [ "$BWRAP_AVAILABLE" = true ]; then
   echo "    All policy commands run transparently via the host proxy."
   echo ""
   
+  if [[ ${#INNER_CMD[@]} -eq 0 ]]; then
+    INNER_CMD=("/bin/bash")
+  fi
+
   "$BWRAP_PATH" "${BWRAP_ARGS[@]}" \
     --chdir "$WORKSPACE_PATH" \
     --setenv PATH "/tmp/llm-sandbox-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     --setenv HOME "/tmp" \
-    /bin/bash
+    "${INNER_CMD[@]}"
 else
   # Fallback to pure path interception on environments without bwrap
   echo "[WARNING]: Bubblewrap is not installed/functional on this host."
@@ -183,6 +196,10 @@ else
   echo "[!] Welcome to the Policy-Enforced Shell!"
   echo ""
 
-  # Start interactive bash with the sandboxed PATH prepended
-  PATH="/tmp/llm-sandbox-bin:$PATH" HOME="/tmp" bash --noprofile --norc
+  if [[ ${#INNER_CMD[@]} -eq 0 ]]; then
+    INNER_CMD=("bash" "--noprofile" "--norc")
+  fi
+
+  # Start command with the sandboxed PATH prepended
+  PATH="/tmp/llm-sandbox-bin:$PATH" HOME="/tmp" exec "${INNER_CMD[@]}"
 fi
